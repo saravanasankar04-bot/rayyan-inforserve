@@ -1,0 +1,29 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Python / Django
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+backend/db.sqlite3
+backend/staticfiles/
+backend/protected_media/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/npm-debug.log*
+
+# Generated source bundles & OS/IDE noise
+FRONTEND_SOURCE.md
+BACKEND_SOURCE.md
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
