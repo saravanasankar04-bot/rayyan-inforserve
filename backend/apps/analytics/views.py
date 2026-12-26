@@ -43,17 +43,20 @@ def _pct_delta(curr: float, prev: float) -> float:
 
 
 def compute_dashboard_payload(period: str = "monthly", user=None) -> dict:
+    from collections import defaultdict
+
     days = PERIOD_DAYS.get(period, 30)
     today = timezone.localdate()
     start_date = today - timedelta(days=days - 1)
     prev_end = start_date - timedelta(days=1)
     prev_start = prev_end - timedelta(days=days - 1)
+    now = timezone.now()
 
     full_access = (user is None) or can_view_all_customers(user)
     can_see_ai = (user is None) or (user.role in ("admin", "manager", "finance", "auditor"))
 
     customers_qs = Customer.objects.all() if full_access else Customer.objects.filter(Q(assigned_to=user) | Q(created_by=user))
-    invoices = (
+    invoices_qs = (
         BillingDocument.objects.filter(doc_type="invoice").exclude(status="cancelled")
         if full_access
         else BillingDocument.objects.filter(doc_type="invoice").exclude(status="cancelled").filter(Q(customer__assigned_to=user) | Q(created_by=user))
@@ -72,36 +75,124 @@ def compute_dashboard_payload(period: str = "monthly", user=None) -> dict:
     )
     tasks_qs = Task.objects.all() if full_access else Task.objects.filter(Q(assigned_to=user) | Q(created_by=user))
 
-    curr_inv = invoices.filter(issue_date__gte=start_date, issue_date__lte=today)
-    prev_inv = invoices.filter(issue_date__gte=prev_start, issue_date__lte=prev_end)
+    # Fetch compact row tuples in minimal queries (fast even on 0.1 vCPU)
+    cust_rows = list(customers_qs.values("id", "customer_code", "display_name", "category", "status", "assigned_to_id", "created_at"))
+    inv_rows = list(invoices_qs.values("customer_id", "issue_date", "due_date", "status", "total_amount", "amount_paid", "balance_due"))
+    pay_rows = list(payments_qs.values("payment_date", "amount"))
+    exp_rows = list(expenses_qs.values("expense_date", "category", "amount"))
+    task_rows = list(tasks_qs.values("status", "due_at", "assigned_to_id"))
 
-    curr_billed = float(curr_inv.aggregate(s=Sum("total_amount"))["s"] or 0)
-    prev_billed = float(prev_inv.aggregate(s=Sum("total_amount"))["s"] or 0)
+    # Period KPIs & Monthly Trend in one pass
+    curr_billed = prev_billed = all_time_billed = all_time_collected = total_outstanding = total_overdue = 0.0
+    aging = {"current": 0.0, "1_30": 0.0, "31_60": 0.0, "61_plus": 0.0}
+    status_map = defaultdict(lambda: {"count": 0, "amount": 0.0})
+    cust_billed = defaultdict(float)
+    cust_outstanding = defaultdict(float)
+    month_billed = defaultdict(float)
+    month_collected = defaultdict(float)
+    month_expenses = defaultdict(float)
 
-    curr_collected = float(payments_qs.filter(payment_date__gte=start_date, payment_date__lte=today).aggregate(s=Sum("amount"))["s"] or 0)
-    prev_collected = float(payments_qs.filter(payment_date__gte=prev_start, payment_date__lte=prev_end).aggregate(s=Sum("amount"))["s"] or 0)
+    for inv in inv_rows:
+        tot = float(inv["total_amount"] or 0)
+        paid = float(inv["amount_paid"] or 0)
+        bal = float(inv["balance_due"] or 0)
+        idate = inv["issue_date"]
+        ddate = inv["due_date"]
 
-    curr_expenses = float(expenses_qs.filter(expense_date__gte=start_date, expense_date__lte=today).aggregate(s=Sum("amount"))["s"] or 0)
-    prev_expenses = float(expenses_qs.filter(expense_date__gte=prev_start, expense_date__lte=prev_end).aggregate(s=Sum("amount"))["s"] or 0)
+        all_time_billed += tot
+        all_time_collected += paid
+        if bal > 0:
+            total_outstanding += bal
+            if ddate and ddate < today:
+                total_overdue += bal
+            if not ddate or ddate >= today:
+                aging["current"] += bal
+            else:
+                diff = (today - ddate).days
+                if diff <= 30:
+                    aging["1_30"] += bal
+                elif diff <= 60:
+                    aging["31_60"] += bal
+                else:
+                    aging["61_plus"] += bal
 
-    curr_new_customers = customers_qs.filter(created_at__date__gte=start_date, created_at__date__lte=today).count()
-    prev_new_customers = customers_qs.filter(created_at__date__gte=prev_start, created_at__date__lte=prev_end).count()
+        if idate:
+            if start_date <= idate <= today:
+                curr_billed += tot
+            elif prev_start <= idate <= prev_end:
+                prev_billed += tot
+            month_billed[(idate.year, idate.month)] += tot
 
-    total_outstanding = float(invoices.filter(balance_due__gt=0).aggregate(s=Sum("balance_due"))["s"] or 0)
-    total_overdue = float(invoices.filter(due_date__lt=today, balance_due__gt=0).aggregate(s=Sum("balance_due"))["s"] or 0)
-    now = timezone.now()
+        status_map[inv["status"]]["count"] += 1
+        status_map[inv["status"]]["amount"] += tot
+        cust_billed[inv["customer_id"]] += tot
+        cust_outstanding[inv["customer_id"]] += bal
+
+    curr_collected = prev_collected = 0.0
+    for p in pay_rows:
+        amt = float(p["amount"] or 0)
+        pdate = p["payment_date"]
+        if pdate:
+            if start_date <= pdate <= today:
+                curr_collected += amt
+            elif prev_start <= pdate <= prev_end:
+                prev_collected += amt
+            month_collected[(pdate.year, pdate.month)] += amt
+
+    curr_expenses = prev_expenses = 0.0
+    exp_cat_map = defaultdict(float)
+    for ex in exp_rows:
+        amt = float(ex["amount"] or 0)
+        edate = ex["expense_date"]
+        exp_cat_map[ex["category"]] += amt
+        if edate:
+            if start_date <= edate <= today:
+                curr_expenses += amt
+            elif prev_start <= edate <= prev_end:
+                prev_expenses += amt
+            month_expenses[(edate.year, edate.month)] += amt
+
+    curr_new_customers = prev_new_customers = active_customers = 0
+    cust_cat_map = defaultdict(int)
+    emp_cust_counts = defaultdict(int)
+    for c in cust_rows:
+        if c["status"] == "active":
+            active_customers += 1
+        cust_cat_map[c["category"]] += 1
+        if c["assigned_to_id"]:
+            emp_cust_counts[c["assigned_to_id"]] += 1
+        cdate = c["created_at"].date() if c["created_at"] else None
+        if cdate:
+            if start_date <= cdate <= today:
+                curr_new_customers += 1
+            elif prev_start <= cdate <= prev_end:
+                prev_new_customers += 1
+
+    pending_tasks = overdue_tasks = 0
+    emp_completed = defaultdict(int)
+    emp_overdue = defaultdict(int)
+    for t in task_rows:
+        st = t["status"]
+        uid = t["assigned_to_id"]
+        if st in ("pending", "in_progress"):
+            pending_tasks += 1
+            if t["due_at"] and t["due_at"] < now:
+                overdue_tasks += 1
+                if uid:
+                    emp_overdue[uid] += 1
+        elif st == "completed" and uid:
+            emp_completed[uid] += 1
 
     # Monthly trend (last 6 months)
     monthly_series = []
     for i in range(5, -1, -1):
-        m_end = (today.replace(day=1) - timedelta(days=1)) if i > 0 else today
+        y = today.year
+        m = today.month - i
+        while m <= 0:
+            m += 12
+            y -= 1
+        m_start = today.replace(year=y, month=m, day=1)
         if i > 0:
-            y = today.year
-            m = today.month - i
-            while m <= 0:
-                m += 12
-                y -= 1
-            m_start = today.replace(year=y, month=m, day=1)
             next_m = m + 1
             next_y = y
             if next_m > 12:
@@ -109,13 +200,12 @@ def compute_dashboard_payload(period: str = "monthly", user=None) -> dict:
                 next_y += 1
             m_end = today.replace(year=next_y, month=next_m, day=1) - timedelta(days=1)
         else:
-            m_start = today.replace(day=1)
             m_end = today
 
-        m_billed = float(invoices.filter(issue_date__gte=m_start, issue_date__lte=m_end).aggregate(s=Sum("total_amount"))["s"] or 0)
-        m_collected = float(payments_qs.filter(payment_date__gte=m_start, payment_date__lte=m_end).aggregate(s=Sum("amount"))["s"] or 0)
-        m_expenses = float(expenses_qs.filter(expense_date__gte=m_start, expense_date__lte=m_end).aggregate(s=Sum("amount"))["s"] or 0)
-        m_customers = customers_qs.filter(created_at__date__lte=m_end).count()
+        m_billed = month_billed[(y, m)]
+        m_collected = month_collected[(y, m)]
+        m_expenses = month_expenses[(y, m)]
+        m_customers = sum(1 for c in cust_rows if c["created_at"] and c["created_at"].date() <= m_end)
         monthly_series.append({
             "label": m_start.strftime("%b %Y"),
             "billed": round(m_billed, 2),
@@ -125,88 +215,57 @@ def compute_dashboard_payload(period: str = "monthly", user=None) -> dict:
             "customers": m_customers,
         })
 
-    # Aging buckets
-    aging = {"current": 0.0, "1_30": 0.0, "31_60": 0.0, "61_plus": 0.0}
-    for inv in invoices.filter(balance_due__gt=0):
-        bal = float(inv.balance_due)
-        if not inv.due_date or inv.due_date >= today:
-            aging["current"] += bal
-        else:
-            diff = (today - inv.due_date).days
-            if diff <= 30:
-                aging["1_30"] += bal
-            elif diff <= 60:
-                aging["31_60"] += bal
-            else:
-                aging["61_plus"] += bal
+    status_breakdown = [
+        {"status": st, "count": v["count"], "amount": round(v["amount"], 2)}
+        for st, v in sorted(status_map.items())
+    ]
+    expense_by_cat = [
+        {"category": cat, "amount": round(amt, 2)}
+        for cat, amt in sorted(exp_cat_map.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    customer_by_cat = [
+        {"category": cat, "count": cnt}
+        for cat, cnt in sorted(cust_cat_map.items(), key=lambda kv: kv[1], reverse=True)
+    ]
 
-    # Invoice status breakdown
-    status_breakdown = list(
-        invoices.values("status").annotate(count=Count("id"), amount=Sum("total_amount")).order_by("status")
-    )
-    for row in status_breakdown:
-        row["amount"] = float(row["amount"] or 0)
-
-    # Expense by category
-    expense_by_cat = list(
-        expenses_qs.values("category").annotate(amount=Sum("amount")).order_by("-amount")
-    )
-    for row in expense_by_cat:
-        row["amount"] = float(row["amount"] or 0)
-
-    # Customer category breakdown
-    customer_by_cat = list(
-        customers_qs.values("category").annotate(count=Count("id")).order_by("-count")
-    )
-
-    # Employee performance leaderboard (scoped to self for restricted roles)
     emp_qs = User.objects.filter(is_active=True) if full_access else User.objects.filter(pk=user.pk)
-    employee_perf = []
-    for u in emp_qs.annotate(
-        customers=Count("assigned_customers", distinct=True),
-        completed_tasks=Count("assigned_tasks", filter=Q(assigned_tasks__status="completed"), distinct=True),
-        overdue_tasks=Count("assigned_tasks", filter=Q(assigned_tasks__status__in=["pending", "in_progress"], assigned_tasks__due_at__lt=now), distinct=True),
-        interactions=Count("logged_interactions", distinct=True),
-    )[:10]:
-        employee_perf.append({
+    int_counts = dict(
+        CustomerInteraction.objects.values("employee_id").annotate(n=Count("id")).values_list("employee_id", "n")
+    )
+    employee_perf = [
+        {
             "id": str(u.id),
             "name": u.get_full_name(),
             "role": u.role,
-            "customers": u.customers,
-            "completed_tasks": u.completed_tasks,
-            "overdue_tasks": u.overdue_tasks,
-            "interactions": u.interactions,
-        })
+            "customers": emp_cust_counts[u.id],
+            "completed_tasks": emp_completed[u.id],
+            "overdue_tasks": emp_overdue[u.id],
+            "interactions": int_counts.get(u.id, 0),
+        }
+        for u in emp_qs[:10]
+    ]
 
-    # Top customers by revenue
-    top_customers = []
-    for c in customers_qs.annotate(
-        billed=Sum(
-            "billing_documents__total_amount",
-            filter=Q(billing_documents__doc_type="invoice") & ~Q(billing_documents__status="cancelled"),
-        ),
-        outstanding=Sum(
-            "billing_documents__balance_due",
-            filter=Q(billing_documents__doc_type="invoice") & ~Q(billing_documents__status="cancelled"),
-        ),
-    ).order_by("-billed")[:6]:
-        top_customers.append({
-            "id": str(c.id),
-            "customer_code": c.customer_code,
-            "display_name": c.display_name,
-            "category": c.category,
-            "status": c.status,
-            "billed": float(c.billed or 0),
-            "outstanding": float(c.outstanding or 0),
-        })
+    cust_rows_sorted = sorted(cust_rows, key=lambda c: cust_billed[c["id"]], reverse=True)[:6]
+    top_customers = [
+        {
+            "id": str(c["id"]),
+            "customer_code": c["customer_code"],
+            "display_name": c["display_name"],
+            "category": c["category"],
+            "status": c["status"],
+            "billed": round(cust_billed[c["id"]], 2),
+            "outstanding": round(cust_outstanding[c["id"]], 2),
+        }
+        for c in cust_rows_sorted
+    ]
 
     return {
         "period": period,
         "scope": "organization" if full_access else "assigned_only",
         "date_range": {"start": start_date.isoformat(), "end": today.isoformat()},
         "kpis": {
-            "total_customers": customers_qs.count(),
-            "active_customers": customers_qs.filter(status="active").count(),
+            "total_customers": len(cust_rows),
+            "active_customers": active_customers,
             "new_customers": {"value": curr_new_customers, "delta_pct": _pct_delta(curr_new_customers, prev_new_customers)},
             "billed_revenue": {"value": round(curr_billed, 2), "delta_pct": _pct_delta(curr_billed, prev_billed)},
             "collected_revenue": {"value": round(curr_collected, 2), "delta_pct": _pct_delta(curr_collected, prev_collected)},
@@ -214,12 +273,12 @@ def compute_dashboard_payload(period: str = "monthly", user=None) -> dict:
             "net_profit": round(curr_collected - curr_expenses, 2) if full_access else round(curr_collected, 2),
             "total_outstanding": round(total_outstanding, 2),
             "total_overdue": round(total_overdue, 2),
-            "all_time_billed": round(float(invoices.aggregate(s=Sum("total_amount"))["s"] or 0), 2),
-            "all_time_collected": round(float(invoices.aggregate(s=Sum("amount_paid"))["s"] or 0), 2),
+            "all_time_billed": round(all_time_billed, 2),
+            "all_time_collected": round(all_time_collected, 2),
             "total_documents": docs_qs.count(),
             "open_complaints": complaints_qs.filter(status__in=["open", "investigating"]).count(),
-            "overdue_tasks": tasks_qs.filter(status__in=["pending", "in_progress"], due_at__lt=now).count(),
-            "pending_tasks": tasks_qs.filter(status__in=["pending", "in_progress"]).count(),
+            "overdue_tasks": overdue_tasks,
+            "pending_tasks": pending_tasks,
             "open_ai_findings": AIFinding.objects.filter(status="open").count() if can_see_ai else 0,
             "critical_ai_findings": AIFinding.objects.filter(status="open", severity__in=["high", "critical"]).count() if can_see_ai else 0,
         },
