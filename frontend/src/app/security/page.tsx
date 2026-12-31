@@ -24,6 +24,10 @@ export default function SecurityPage() {
   const [loading, setLoading] = useState(true);
   const [mfaSetup, setMfaSetup] = useState<any>(null);
   const [otp, setOtp] = useState("");
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
   const [user, setUser] = useState<any>(getStoredUser());
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" }>({ msg: "", type: "success" });
 
@@ -108,6 +112,28 @@ export default function SecurityPage() {
     }
   }
 
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (newPassword !== confirmPassword) {
+      return setToast({ msg: "New passwords do not match.", type: "error" });
+    }
+    setPwSaving(true);
+    try {
+      await apiFetch("/auth/change-password/", {
+        method: "POST",
+        body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+      });
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setToast({ msg: "Password changed successfully!", type: "success" });
+    } catch (err: any) {
+      setToast({ msg: err.message || "Failed to change password.", type: "error" });
+    } finally {
+      setPwSaving(false);
+    }
+  }
+
   return (
     <AppShell>
       <PageHeader
@@ -141,7 +167,7 @@ export default function SecurityPage() {
         {([
           ["audit", "Audit Logs"],
           ["sessions", "Active Sessions"],
-          ["mfa", "MFA Setup"],
+          ["mfa", "Password & MFA"],
           ["events", "Security Events"],
           ["backups", "Backups"],
         ] as const).map(([id, label]) => (
@@ -225,36 +251,65 @@ export default function SecurityPage() {
           </table>
         </div>
       ) : tab === "mfa" ? (
-        <div className="card p-6 max-w-xl space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="grid lg:grid-cols-2 gap-6 max-w-4xl">
+          <div className="card p-6 space-y-4">
             <div className="flex items-center gap-2">
               <KeyRound className="w-5 h-5 text-indigo-600" />
-              <h3 className="text-base font-bold text-slate-900">Multi-Factor Authentication (TOTP)</h3>
+              <h3 className="text-base font-bold text-slate-900">Change Account Password</h3>
             </div>
-            <Badge value={user?.mfa_enabled ? "active" : "pending"} />
-          </div>
-          <p className="text-sm text-slate-600">
-            Protect your account with Google Authenticator, Authy, or Microsoft Authenticator.
-          </p>
-          {!user?.mfa_enabled && !mfaSetup && (
-            <button onClick={startMFA} className="btn-primary">Configure Authenticator App</button>
-          )}
-          {mfaSetup && (
-            <div className="space-y-4 pt-2">
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-center gap-4">
-                <img src={mfaSetup.qr_code_data_url} alt="MFA QR Code" className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1" />
-                <div className="text-xs space-y-2">
-                  <div className="font-semibold text-slate-800">1. Scan this QR code in your authenticator app</div>
-                  <div className="text-slate-500">Manual key:</div>
-                  <code className="block px-2.5 py-1.5 rounded bg-white border border-slate-200 font-mono text-indigo-700 break-all">{mfaSetup.secret}</code>
-                </div>
+            <p className="text-sm text-slate-600">
+              Update your login password (minimum 8 characters).
+            </p>
+            <form onSubmit={handleChangePassword} className="space-y-3">
+              <div>
+                <label className="label">Current Password</label>
+                <input type="password" required className="input" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} />
               </div>
-              <form onSubmit={enableMFA} className="flex gap-2">
-                <input required maxLength={6} className="input max-w-[180px] font-mono tracking-widest text-center" placeholder="123456" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
-                <button type="submit" className="btn-primary">Verify & Enable MFA</button>
-              </form>
+              <div>
+                <label className="label">New Password</label>
+                <input type="password" required minLength={8} className="input" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+              </div>
+              <div>
+                <label className="label">Confirm New Password</label>
+                <input type="password" required minLength={8} className="input" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
+              </div>
+              <button type="submit" disabled={pwSaving} className="btn-primary">
+                {pwSaving ? "Updating..." : "Update Password"}
+              </button>
+            </form>
+          </div>
+
+          <div className="card p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-emerald-600" />
+                <h3 className="text-base font-bold text-slate-900">Multi-Factor Authentication (TOTP)</h3>
+              </div>
+              <Badge value={user?.mfa_enabled ? "active" : "pending"} />
             </div>
-          )}
+            <p className="text-sm text-slate-600">
+              Protect your account with Google Authenticator, Authy, or Microsoft Authenticator.
+            </p>
+            {!user?.mfa_enabled && !mfaSetup && (
+              <button onClick={startMFA} className="btn-primary">Configure Authenticator App</button>
+            )}
+            {mfaSetup && (
+              <div className="space-y-4 pt-2">
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-center gap-4">
+                  <img src={mfaSetup.qr_code_data_url} alt="MFA QR Code" className="w-36 h-36 rounded-lg border border-slate-200 bg-white p-1" />
+                  <div className="text-xs space-y-2">
+                    <div className="font-semibold text-slate-800">1. Scan this QR code in your authenticator app</div>
+                    <div className="text-slate-500">Manual key:</div>
+                    <code className="block px-2.5 py-1.5 rounded bg-white border border-slate-200 font-mono text-indigo-700 break-all">{mfaSetup.secret}</code>
+                  </div>
+                </div>
+                <form onSubmit={enableMFA} className="flex gap-2">
+                  <input required maxLength={6} className="input max-w-[180px] font-mono tracking-widest text-center" placeholder="123456" value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} />
+                  <button type="submit" className="btn-primary">Verify & Enable MFA</button>
+                </form>
+              </div>
+            )}
+          </div>
         </div>
       ) : tab === "events" ? (
         <div className="card overflow-hidden">
